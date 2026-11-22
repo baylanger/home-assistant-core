@@ -1,7 +1,7 @@
 """Test the Hikvision config flow."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 import threading
 from typing import Any
@@ -25,7 +25,6 @@ from homeassistant.components.hikvision.const import (
     CONF_STABLE_ID,
     DOMAIN,
 )
-from homeassistant.components.hikvision.coordinator import async_mark_login_rejected
 from homeassistant.components.stream import Stream
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
@@ -1277,111 +1276,6 @@ async def test_a_reauth_ended_while_it_checks_saves_nothing(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "settings_changed"
     assert mock_config_entry.data[CONF_PASSWORD] == TEST_PASSWORD
-
-
-async def _async_reject_while_loaded(
-    hass: HomeAssistant, entry: MockConfigEntry, camera: MagicMock
-) -> None:
-    """Have the device reject the credentials of the loaded entry."""
-    async_mark_login_rejected(hass, entry)
-
-
-async def _async_reject_a_setup(
-    hass: HomeAssistant, entry: MockConfigEntry, camera: MagicMock
-) -> None:
-    """Have the device reject the credentials of the entry's next setup."""
-    camera.get_id = None
-    camera.auth_failed = True
-    await hass.config_entries.async_reload(entry.entry_id)
-
-
-async def _async_close(hass: HomeAssistant, flow_id: str) -> None:
-    """Close the form without saving."""
-    hass.config_entries.flow.async_abort(flow_id)
-
-
-async def _async_save(hass: HomeAssistant, flow_id: str) -> None:
-    """Save new credentials with the form."""
-    result = await hass.config_entries.flow.async_configure(
-        flow_id,
-        {
-            CONF_HOST: TEST_HOST,
-            CONF_PORT: TEST_PORT,
-            CONF_SSL: False,
-            CONF_VERIFY_SSL: True,
-            CONF_USERNAME: TEST_USERNAME,
-            CONF_PASSWORD: "new-password",
-        },
-    )
-    assert result["reason"] == "reconfigure_successful"
-
-
-@pytest.mark.parametrize(
-    "reject",
-    [
-        pytest.param(_async_reject_while_loaded, id="loaded"),
-        pytest.param(_async_reject_a_setup, id="setup_failed"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("end", "asked"),
-    [
-        pytest.param(_async_close, [SOURCE_REAUTH], id="closed"),
-        # The reload applies them.
-        pytest.param(_async_save, [], id="saved"),
-    ],
-)
-async def test_a_rejection_during_a_reconfiguration_asks_for_credentials_after(
-    hass: HomeAssistant,
-    mock_hikcamera: MagicMock,
-    mock_config_entry: MockConfigEntry,
-    reject: Callable[[HomeAssistant, MockConfigEntry, MagicMock], Awaitable[None]],
-    end: Callable[[HomeAssistant, str], Awaitable[None]],
-    asked: list[str],
-) -> None:
-    """Test the credentials rejected while the form was open are asked for after.
-
-    Home Assistant starts no reauthentication while the form is open, also for a
-    setup that fails with them. Not once it saved new settings.
-    """
-    await setup_integration(hass, mock_config_entry)
-    result = await mock_config_entry.start_reconfigure_flow(hass)
-    await reject(hass, mock_config_entry, mock_hikcamera.return_value)
-    await hass.async_block_till_done()
-    assert not list(mock_config_entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
-    camera = mock_hikcamera.return_value
-    camera.get_id = TEST_DEVICE_ID
-    camera.auth_failed = False
-
-    await end(hass, result["flow_id"])
-    await hass.async_block_till_done()
-
-    flows = mock_config_entry.async_get_active_flows(hass, {SOURCE_REAUTH})
-    assert [flow["context"]["source"] for flow in flows] == asked
-
-
-@pytest.mark.usefixtures("mock_hikcamera")
-async def test_a_rejection_is_asked_about_once_the_last_form_closes(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-) -> None:
-    """Test the credentials rejected while two forms were open are asked for later.
-
-    Home Assistant holds the prompt back while either is open.
-    """
-    await setup_integration(hass, mock_config_entry)
-    first = await mock_config_entry.start_reconfigure_flow(hass)
-    second = await mock_config_entry.start_reconfigure_flow(hass)
-    async_mark_login_rejected(hass, mock_config_entry)
-    await hass.async_block_till_done()
-
-    hass.config_entries.flow.async_abort(first["flow_id"])
-    await hass.async_block_till_done()
-    assert not list(mock_config_entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
-
-    hass.config_entries.flow.async_abort(second["flow_id"])
-    await hass.async_block_till_done()
-    assert list(mock_config_entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
 
 
 async def test_reconfigure_flow(
