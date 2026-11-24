@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 import logging
-from typing import Any
+from typing import Any, NamedTuple, cast
 import uuid
 from xml.etree.ElementTree import ParseError
 
@@ -15,6 +15,7 @@ from pyhik.constants import NVR_DEVICE, SENSOR_MAP
 from pyhik.hikvision import HikCamera, VideoChannel, get_video_channels
 from pyhik.image import ImageChannelInfo, ImageSetting
 from pyhik.isapi import (
+    DETECTIONS,
     ISAPIAuthError,
     ISAPIClient,
     ISAPIConnectionError,
@@ -109,16 +110,26 @@ NVR_DISCOVERY_TIME = timedelta(minutes=1)
 # by the next setup, which would otherwise spend its time on them again.
 _SLOW_CHANNELS: HassKey[dict[str, set[int]]] = HassKey(f"{DOMAIN}_slow_channels")
 SLOW_CHANNEL_TIME = timedelta(seconds=10)
+
+
+class _CameraRead(NamedTuple):
+    """What a setup read of a camera of an NVR, kept as its polls change it."""
+
+    settings: list[ImageSetting]
+    values: Any
+    detections: list[str] | None
+    unreached: list[str]
+    # Whether its last poll worked: one that failed shows it unavailable still.
+    success: bool
+    # Whether its image settings were asked for: a camera the NVR did not list
+    # then was read for its detections only.
+    image_asked: bool
+
+
 # What a setup read of each camera of an NVR, by entry, with the settings it read
 # them with: a setup that runs out of time keeps those it does not get to.
 _CAMERAS_READ: HassKey[
-    dict[
-        str,
-        tuple[
-            tuple[dict[str, object], str],
-            dict[int, tuple[list[ImageSetting], Any, bool]],
-        ],
-    ]
+    dict[str, tuple[tuple[dict[str, object], str], dict[int, _CameraRead]]]
 ] = HassKey(f"{DOMAIN}_cameras_read")
 
 # What the event stream feeds, in the order they are set up: before the image
@@ -1074,11 +1085,26 @@ class _ImageDiscovery:
         self._close = close
         # What failed and may work later, to read again.
         self.retries: list[_Probe] = []
+        # Found to be a recorder: set up again as one, nothing more is read.
+        self._recorder = False
+        # The cameras the NVR lists that have no image settings, for good.
+        self._image_absent: set[int] = set()
 
     def _retry(self, probe: _Probe) -> None:
         """Read this again later."""
         if probe not in self.retries:
             self.retries.append(probe)
+
+    def _retry_unreached_detections(
+        self, coordinator: HikvisionImageCoordinator
+    ) -> None:
+        """Read again later the detections the first poll could not reach."""
+        if coordinator.unreached_detections:
+            self._retry(
+                read_detections(
+                    coordinator.unreached_detections, coordinator.detection_channel
+                )
+            )
 
     async def _async_send[_T](self, job: Callable[[], _T]) -> _T:
         """Send a discovery request, one at a time on the client.
@@ -1178,9 +1204,47 @@ class _ImageDiscovery:
             if _may_work_later(err):
                 self._retry(probe)
             return False
+        self._retry_unreached_detections(coordinator)
         return True
 
+    async def _async_detections_only(
+        self,
+        found: list[HikvisionImageCoordinator],
+        channel: int | None,
+        what: str,
+    ) -> HikvisionImageCoordinator | None:
+        """Find the detections of a camera whose image settings were not found.
+
+        Its detections can still be turned on and off. None if it has none.
+        """
+        coordinator = HikvisionImageCoordinator(
+            self._hass, self._entry, self._shared, [], channel
+        )
+        data = self._entry.runtime_data
+        # During its first refresh: a 401 there stops the others too.
+        data.image_coordinators = [*found, coordinator]
+        try:
+            await coordinator.async_config_entry_first_refresh()
+        except ConfigEntryNotReady as err:
+            _LOGGER.debug("Unable to read the detections of %s: %s", what, err)
+            return None
+        finally:
+            data.image_coordinators = found
+        self._retry_unreached_detections(coordinator)
+        return coordinator if coordinator.detections else None
+
     async def async_camera(self) -> list[HikvisionImageCoordinator]:
+        """Discover the image settings and detections of a standalone camera."""
+        coordinators = await self._async_camera_image_settings()
+        if coordinators or self._recorder:
+            return coordinators
+        if (
+            coordinator := await self._async_detections_only([], None, self._host)
+        ) is None:
+            return []
+        return [coordinator]
+
+    async def _async_camera_image_settings(self) -> list[HikvisionImageCoordinator]:
         """Discover the image settings of a standalone camera."""
         host = self._host
         try:
@@ -1234,6 +1298,7 @@ class _ImageDiscovery:
         ) or not await self._async_list_image_channels(quiet=True):
             return False
         self._async_set_up_as_a_recorder()
+        self._recorder = True
         return True
 
     @callback
@@ -1247,6 +1312,9 @@ class _ImageDiscovery:
         _async_record_recorder(self._hass, self._entry)
         # Once this setup ends: a reload waits for it.
         self._hass.config_entries.async_schedule_reload(self._entry.entry_id)
+
+    # The cameras the NVR lists as disabled.
+    _disabled_image_channels: frozenset[int] = frozenset()
 
     async def _async_list_image_channels(
         self, *, quiet: bool
@@ -1278,6 +1346,11 @@ class _ImageDiscovery:
                     "Unable to read the image settings of %s: %s", host, err
                 )
             return []
+        self._disabled_image_channels = frozenset(
+            image_channel.id
+            for image_channel in image_channels
+            if image_channel.enabled is False
+        )
         return [
             image_channel
             for image_channel in image_channels
@@ -1287,13 +1360,27 @@ class _ImageDiscovery:
     async def async_nvr_cameras(self) -> list[HikvisionImageCoordinator]:
         """Discover the image settings of the cameras attached to an NVR.
 
-        One after the other, each taking up to the client's timeout if it does not
-        answer: once past NVR_DISCOVERY_TIME, those left are tried again later. The
-        slow ones last, so that the next setup gets further.
+        And the detections of each, also of a camera whose image settings were not
+        found. One after the other, each taking up to the client's timeout if it
+        does not answer: once past NVR_DISCOVERY_TIME, those left are tried again
+        later. The slow ones last, so that the next setup gets further.
         """
         host = self._host
-        client = self._shared.client
         coordinators: list[HikvisionImageCoordinator] = []
+        listed = [
+            image_channel.id
+            for image_channel in await self._async_list_image_channels(quiet=False)
+        ]
+        # And the enabled video channels of the NVR it does not list, all of them
+        # without a list: their detections can still be turned on and off.
+        unlisted = sorted(
+            channel
+            for channel, video_channel in self._entry.runtime_data.channels.items()
+            if video_channel.enabled
+            and channel not in listed
+            # Turned off on the NVR, also when its video input is not.
+            and channel not in self._disabled_image_channels
+        )
         slow = self._hass.data.setdefault(_SLOW_CHANNELS, {}).setdefault(
             self._entry.entry_id, set()
         )
@@ -1302,30 +1389,31 @@ class _ImageDiscovery:
         # runs out of time reads others again, such as a replaced camera.
         order = {channel: index for index, channel in enumerate(read)}
         # Those no setup read yet first, then the slow ones last.
-        image_channels = sorted(
-            await self._async_list_image_channels(quiet=False),
-            key=lambda image_channel: (
-                image_channel.id in read,
-                image_channel.id in slow,
-                order.get(image_channel.id, 0),
+        # A camera kept without its image settings asked for, as it was not listed
+        # then, is read again now that it is.
+        for channel in listed:
+            if channel in read and not read[channel].image_asked:
+                del read[channel]
+        channels = sorted(
+            (*listed, *unlisted),
+            key=lambda channel: (
+                channel in read,
+                channel in slow,
+                order.get(channel, 0),
             ),
         )
         deadline = self._hass.loop.time() + NVR_DISCOVERY_TIME.total_seconds()
         timed: tuple[int, float] | None = None
-        for index, image_channel in enumerate(image_channels):
+        for index, channel in enumerate(channels):
             _note_slow(slow, timed, self._hass.loop.time())
             timed = None
             if index and self._hass.loop.time() >= deadline:
-                left = [
-                    image_channel.id
-                    for image_channel in image_channels[index:]
-                    if image_channel.id not in read
-                ]
+                left = [channel for channel in channels[index:] if channel not in read]
                 # As an earlier setup read them: the polling reads them again.
                 coordinators.extend(
-                    self._coordinator_read_before(channel, *read[channel])
-                    for image_channel in image_channels[index:]
-                    if (channel := image_channel.id) in read
+                    self._coordinator_read_before(channel, read[channel])
+                    for channel in channels[index:]
+                    if channel in read
                 )
                 if left:
                     _LOGGER.warning(
@@ -1335,56 +1423,52 @@ class _ImageDiscovery:
                         len(left),
                     )
                 for channel in left:
-                    self._retry(read_channel(channel))
+                    # Its detections too: its image settings may never be read.
+                    self._retry(read_detections(list(DETECTIONS), channel))
+                    if channel in listed:
+                        self._retry(read_channel(channel))
                 break
-            channel = image_channel.id
             timed = (channel, self._hass.loop.time())
             what = f"channel {channel} of {host}"
-            try:
-                settings = await self._async_send(
-                    partial(client.get_image_settings, channel, proxy=True)
+            coordinator = None
+            if (
+                channel in listed
+                and (
+                    coordinator := await self._async_channel_image_settings(
+                        coordinators, channel, what
+                    )
                 )
-            except ISAPINotSupportedError:
-                # The NVR may list a camera that it cannot proxy.
-                _LOGGER.debug("%s has no image settings", what)
-                read.pop(channel, None)
-                # Read after the others next time: it will not have them then
-                # either, and its read would hold back the next cameras again.
-                slow.add(channel)
-                timed = None
-                continue
-            except ISAPIError as err:
-                if isinstance(err, ISAPIAuthError) and err.status_code == 401:
-                    raise await self._async_rejected() from err
-                _LOGGER.warning(
-                    "Unable to read the image settings of %s: %s", what, err
-                )
-                if _may_work_later(err):
-                    self._retry(read_channel(channel))
+                is None
+            ):
                 # Read after the others next time, however fast it failed.
                 slow.add(channel)
                 timed = None
-                continue
-            coordinator = HikvisionImageCoordinator(
-                self._hass, self._entry, self._shared, settings, channel
-            )
-            # Before its first refresh: a 401 there stops the others too.
-            self._entry.runtime_data.image_coordinators = [*coordinators, coordinator]
-            if await self._async_first_refresh(
-                coordinator, what, read_channel(channel)
-            ):
-                coordinators.append(coordinator)
-                # Last in the order: read now.
+            if coordinator is None:
+                coordinator = await self._async_detections_only(
+                    coordinators, channel, what
+                )
+            if coordinator is None:
                 read.pop(channel, None)
-                _keep_read(read, channel, settings, coordinator)
-            else:
                 slow.add(channel)
                 timed = None
+                continue
+            coordinators.append(coordinator)
+            # Last in the order: read now.
+            read.pop(channel, None)
+            if (
+                channel in listed
+                and not coordinator.settings
+                and channel not in self._image_absent
+            ):
+                # Its image settings are still to read: not kept, so that the next
+                # setup reads it first, as the retry of this one would have.
+                continue
+            _keep_read(read, channel, coordinator, image_asked=channel in listed)
         _note_slow(slow, timed, self._hass.loop.time())
         self._entry.runtime_data.image_coordinators = coordinators
         return coordinators
 
-    def _cameras_read(self) -> dict[int, tuple[list[ImageSetting], Any, bool]]:
+    def _cameras_read(self) -> dict[int, _CameraRead]:
         """Return what earlier setups read of the cameras of this recorder."""
         data = self._entry.runtime_data
         # With these settings, and the same recorder: another one at the address
@@ -1397,26 +1481,66 @@ class _ImageDiscovery:
         return kept[1]
 
     def _coordinator_read_before(
-        self, channel: int, settings: list[ImageSetting], values: Any, success: bool
+        self, channel: int, kept: _CameraRead
     ) -> HikvisionImageCoordinator:
         """Return the coordinator of a camera an earlier setup read.
 
         Unavailable still if its last poll failed: no read succeeded since.
         """
         coordinator = HikvisionImageCoordinator(
+            self._hass, self._entry, self._shared, kept.settings, channel
+        )
+        coordinator.detections = kept.detections
+        # Read again later, as the setup that read the camera would have.
+        coordinator.unreached_detections = list(kept.unreached)
+        self._retry_unreached_detections(coordinator)
+        coordinator.async_set_updated_data(kept.values)
+        coordinator.last_update_success = kept.success
+        _keep_read(
+            self._cameras_read(), channel, coordinator, image_asked=kept.image_asked
+        )
+        return coordinator
+
+    async def _async_channel_image_settings(
+        self, found: list[HikvisionImageCoordinator], channel: int, what: str
+    ) -> HikvisionImageCoordinator | None:
+        """Discover the image settings of a camera attached to an NVR."""
+        client = self._shared.client
+        try:
+            settings = await self._async_send(
+                partial(client.get_image_settings, channel, proxy=True)
+            )
+        except ISAPINotSupportedError:
+            # The NVR may list a camera that it cannot proxy.
+            _LOGGER.debug("%s has no image settings", what)
+            self._image_absent.add(channel)
+            return None
+        except ISAPIError as err:
+            if isinstance(err, ISAPIAuthError) and err.status_code == 401:
+                raise await self._async_rejected() from err
+            _LOGGER.warning("Unable to read the image settings of %s: %s", what, err)
+            if _may_work_later(err):
+                self._retry(read_channel(channel))
+            else:
+                self._image_absent.add(channel)
+            return None
+        coordinator = HikvisionImageCoordinator(
             self._hass, self._entry, self._shared, settings, channel
         )
-        coordinator.async_set_updated_data(values)
-        coordinator.last_update_success = success
-        _keep_read(self._cameras_read(), channel, settings, coordinator)
-        return coordinator
+        # Before its first refresh: a 401 there stops the others too.
+        self._entry.runtime_data.image_coordinators = [*found, coordinator]
+        if await self._async_first_refresh(coordinator, what, read_channel(channel)):
+            return coordinator
+        self._entry.runtime_data.image_coordinators = found
+        return None
 
 
 def _keep_read(
-    read: dict[int, tuple[list[ImageSetting], Any, bool]],
+    read: dict[int, _CameraRead],
     channel: int,
-    settings: list[ImageSetting],
     coordinator: HikvisionImageCoordinator,
+    *,
+    image_asked: bool,
 ) -> None:
     """Keep what is read of a camera, as its polls and writes change it.
 
@@ -1427,10 +1551,13 @@ def _keep_read(
     @callback
     def _async_update() -> None:
         if coordinator.data is not None:
-            read[channel] = (
-                settings,
+            read[channel] = _CameraRead(
+                coordinator.settings,
                 coordinator.data,
+                coordinator.detections,
+                list(coordinator.unreached_detections),
                 coordinator.last_update_success,
+                image_asked,
             )
 
     _async_update()
@@ -1567,6 +1694,59 @@ def _async_record_recorder(hass: HomeAssistant, entry: HikvisionConfigEntry) -> 
     )
 
 
+class _CheckedClient:
+    """A client whose requests are each checked first, by a check that raises."""
+
+    def __init__(self, client: ISAPIClient, check: Callable[[], None]) -> None:
+        """Initialize the client."""
+        self._client = client
+        self._check = check
+
+    def __getattr__(self, name: str) -> Any:
+        """Return the request, checked when it is made."""
+        request = getattr(self._client, name)
+
+        def _checked(*args: Any, **kwargs: Any) -> Any:
+            self._check()
+            return request(*args, **kwargs)
+
+        return _checked
+
+
+def _get_detections(
+    client: ISAPIClient, detections: tuple[str, ...], channel: int
+) -> None:
+    """Read detections the camera could not be reached for, until one answers.
+
+    One that is read, or that the camera has but could not read now, is found:
+    the setup that follows finds it again. Raise when none is found: the error of
+    the connection at the first one still out of reach, as the next ones would
+    each wait as long, else that none is supported.
+    """
+    for detection in detections:
+        try:
+            client.get_detection_enabled(detection, channel)
+        except ISAPIConnectionError:
+            # Left to the next retry.
+            raise
+        except ISAPIAuthError as err:
+            if err.status_code == 401:
+                raise
+            # Not allowed for this user: as if the camera did not have it.
+        except ISAPINotSupportedError:
+            pass
+        except ISAPIError:
+            return
+        else:
+            return
+    raise ISAPINotSupportedError("None of the detections is supported")
+
+
+def read_detections(detections: list[str], channel: int) -> _Probe:
+    """Return the probe of detections the camera could not be reached for."""
+    return (partial(_get_detections, detections=tuple(detections), channel=channel),)
+
+
 READ_CAMERA: _Probe = (_get_settings, _get_values)
 LIST_CHANNELS: _Probe = (_get_channels,)
 
@@ -1654,16 +1834,20 @@ def _async_retry_image_settings_later(
         """Close a client made for a retry that was cancelled meanwhile."""
         await async_run_to_end(hass, unused.close)
 
+    def _check() -> None:
+        if _stale():
+            raise _RetryStale
+
     def _step_unless_stale(step: _Step, client: ISAPIClient) -> object:
         """Run a step, unless nothing more is wanted from the retry.
 
         A busy executor can start it late, after the check before it was handed
         over: once the password was rejected, the entry began to unload, or its
-        settings changed.
+        settings changed. Checked before each of its requests too: a step can make
+        several, as for the detections.
         """
-        if _stale():
-            raise _RetryStale
-        return step(client)
+        _check()
+        return step(cast(ISAPIClient, _CheckedClient(client, _check)))
 
     async def _async_probe() -> None:
         nonlocal pending
@@ -1711,12 +1895,10 @@ def _async_retry_image_settings_later(
                         if _may_work_later(err):
                             still_failing.append(probe)
                         break
-                    if probe is READ_CAMERA and index == 0:
-                        if _stale():
-                            pending = []
-                            return
+                    if probe is READ_CAMERA and index == 0 and not _stale():
                         # Its settings were read: a camera, also if its values
-                        # fail now, as the setup records it.
+                        # fail now, as the setup records it. Stale, the next step
+                        # ends the retry.
                         _async_record_camera_endpoints(hass, entry)
                 else:
                     if probe is LIST_CHANNELS and not data.is_nvr:
