@@ -372,13 +372,71 @@ class HikvisionImageClient:
     credentials_rejected: bool = False
     closed: bool = False
 
+    async def async_send[_T](
+        self,
+        hass: HomeAssistant,
+        entry: HikvisionConfigEntry,
+        job: Callable[..., _T],
+        *args: Any,
+        on_result: Callable[[_T], Awaitable[None]] | None = None,
+        on_error: Callable[[BaseException], Awaitable[None]] | None = None,
+    ) -> _T:
+        """Send a request to the device. The caller holds the lock.
+
+        Checked again when a worker starts it, which a busy executor can delay: not
+        sent once new settings were saved, or Home Assistant began to stop
+        (ConnectionReplacedError). Run to its end even if the caller is cancelled,
+        which on_result or on_error are then given what it did. A 401 is recorded
+        before the lock is released, in both cases: what waits for the lock must
+        not send the rejected password again.
+        """
+
+        def _send(*job_args: Any) -> _T:
+            if hass.is_stopping or connection_replaced(entry):
+                raise ConnectionReplacedError
+            return run_marking_rejection(entry.runtime_data, job, *job_args)
+
+        async def _async_failed(err: BaseException) -> None:
+            self._async_record_rejection(hass, entry, err)
+            if on_error is not None:
+                await on_error(err)
+
+        try:
+            return await async_run_to_end(
+                hass, _send, *args, on_error=_async_failed, on_result=on_result
+            )
+        except ISAPIAuthError as err:
+            self._async_record_rejection(hass, entry, err)
+            raise
+
+    @callback
+    def _async_record_rejection(
+        self, hass: HomeAssistant, entry: HikvisionConfigEntry, err: BaseException
+    ) -> None:
+        """Record a 401: the device rejects the credentials, not just the request."""
+        if isinstance(err, ISAPIAuthError) and err.status_code == 401:
+            self.credentials_rejected = True
+            async_mark_login_rejected(hass, entry)
+
+
+def connection_replaced(entry: HikvisionConfigEntry) -> bool:
+    """Return whether the entry no longer has the settings its setup connects with.
+
+    Its credentials, or where and how it connects: a flow saved others, which only
+    the reload that follows, or a restart after a failed unload, applies. Nothing
+    more is sent with these meanwhile.
+    """
+    data = entry.runtime_data
+    stored = entry.data
+    return any(stored.get(key) != value for key, value in data.connection.items())
+
 
 def _describe(updates: dict[str, str]) -> str:
     """Return the settings of a write as the logs give them."""
     return ", ".join(f"{path} to {value}" for path, value in updates.items())
 
 
-class _ConnectionReplacedError(Exception):
+class ConnectionReplacedError(Exception):
     """New settings were saved, or Home Assistant began to stop, before it was sent."""
 
 
@@ -417,6 +475,9 @@ class HikvisionImageCoordinator(DataUpdateCoordinator[dict[str, str]]):
             if isinstance(client, HikvisionImageClient)
             else HikvisionImageClient(client)
         )
+        # Told of every refresh and write, without keeping the polling on as a
+        # listener does: what is kept for the next setup.
+        self.on_update: Callable[[], None] | None = None
         self.settings = settings
         self.channel = channel
         # What to pass to the client to reach this camera: nothing for a
@@ -443,6 +504,14 @@ class HikvisionImageCoordinator(DataUpdateCoordinator[dict[str, str]]):
         self.entity_ids: dict[str, str] = {}
         # Set by the unload before its first await, and cleared if it fails.
         self.unloading = False
+
+    @callback
+    @override
+    def async_update_listeners(self) -> None:
+        """Update the listeners, and what is kept of the camera for the next setup."""
+        super().async_update_listeners()
+        if self.on_update is not None:
+            self.on_update()
 
     @property
     def client(self) -> ISAPIClient:
@@ -558,15 +627,8 @@ class HikvisionImageCoordinator(DataUpdateCoordinator[dict[str, str]]):
 
     @property
     def _connection_replaced(self) -> bool:
-        """Return whether the entry no longer has the settings of this client.
-
-        Its credentials, or where and how it connects: a flow saved others, which
-        only the reload that follows, or a restart after a failed unload, applies.
-        Nothing more is sent with these meanwhile.
-        """
-        data = self.config_entry.runtime_data
-        stored = self.config_entry.data
-        return any(stored.get(key) != value for key, value in data.connection.items())
+        """Return whether the entry no longer has the settings of this client."""
+        return connection_replaced(self.config_entry)
 
     async def _async_send[_T](
         self,
@@ -577,28 +639,19 @@ class HikvisionImageCoordinator(DataUpdateCoordinator[dict[str, str]]):
     ) -> _T:
         """Send a request to the camera. The caller holds the lock.
 
-        A 401 is recorded before the lock is released, also when the caller was
-        cancelled while the request ran: what waits for the lock must not send the
-        rejected password again.
-
-        Checked again when a worker starts it, which a busy executor can delay: not
-        sent once new settings were saved, or Home Assistant began to stop.
+        See HikvisionImageClient.async_send: a request whose caller was cancelled
+        that gets a 401 still stops what uses the password, and asks for another.
         """
-
-        def _send(*job_args: Any) -> _T:
-            if self.hass.is_stopping or self._connection_replaced:
-                raise _ConnectionReplacedError
-            return run_marking_rejection(self.config_entry.runtime_data, job, *job_args)
-
         try:
-            return await async_run_to_end(
+            return await self.shared.async_send(
                 self.hass,
-                _send,
+                self.config_entry,
+                job,
                 *args,
                 on_error=on_error or self._async_cancelled_request_failed,
                 on_result=on_result,
             )
-        except _ConnectionReplacedError as err:
+        except ConnectionReplacedError as err:
             # What the caller raises when it finds it before the request: a
             # restart once settings saved after a failed unload retired these.
             data = getattr(self.config_entry, "runtime_data", None)
@@ -610,11 +663,6 @@ class HikvisionImageCoordinator(DataUpdateCoordinator[dict[str, str]]):
                     else "image_settings_closed"
                 ),
             ) from err
-        except ISAPIAuthError as err:
-            if err.status_code == 401:
-                self.credentials_rejected = True
-                async_mark_login_rejected(self.hass, self.config_entry)
-            raise
 
     async def _async_cancelled_request_failed(self, err: BaseException) -> None:
         """Deal with the error of a request whose caller was cancelled."""
